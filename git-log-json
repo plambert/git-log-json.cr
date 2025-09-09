@@ -1,0 +1,142 @@
+#!/usr/bin/env perl
+
+use Modern::Perl qw/2012/;
+use JSON::MaybeXS;
+
+my @git_log_command=qw(git log --date-order --full-history --name-status --log-size);
+my $fields=[
+  { name => 'commit', field => '%H' },
+  { name => 'author_name', field => '%aN' },
+  { name => 'author_email', field => '%aE' },
+  { name => 'author_time', field => '%at' },
+  { name => 'author_date_relative', field => '%ar' },
+  { name => 'author_date_iso8601', field => '%aI' },
+  { name => 'author_date_rfc2822', field => '%aD' },
+  { name => 'committer_name', field => '%cN' },
+  { name => 'committer_email', field => '%cE' },
+  { name => 'committer_time', field => '%ct' },
+  { name => 'committer_date_relative', field => '%cr' },
+  { name => 'committer_date_iso8601', field => '%cI' },
+  { name => 'committer_date_rfc2822', field => '%cD' },
+  { name => 'ref_names', field => '%D' },
+  { name => 'parents', field => '%P' },
+  { name => 'sanitized_filename_from_subject', field => '%f' },
+  { name => 'subject', field => '%s' },
+  { name => 'notes', field => '%N' },
+  { name => 'body', field => '%b' },
+];
+my $diff_flags={
+  'A' => 'added',
+  'C' => 'copied',
+  'D' => 'deleted',
+  'M' => 'modified',
+  'R' => 'renamed',
+  'T' => 'type changed',
+  'U' => 'unmerged',
+  'X' => 'unknown',
+  'B' => 'broken',
+};
+my $commits={};
+my $format=join("%n---%n", map { $_->{field} } (@$fields));
+my $entry;
+my $verbose;
+our $show_state;
+
+sub process_entry {
+  my ($entry, $commits) = @_;
+  state $json=JSON->new->utf8->canonical->allow_nonref;
+  state $count=0;
+  $count += 1;
+  if (defined $entry->{parents}) {
+    $entry->{parents} = [ split /\s+/, $entry->{parents} ];
+  }
+  if (defined $entry->{ref_names}) {
+    $entry->{ref_names} = [ split /,\s+/, $entry->{ref_names} ];
+  }
+  if (defined $commits) {
+    if ('HASH' eq ref $commits) {
+      $commits->{$entry->{commit}}=$entry;
+    }
+    elsif ('ARRAY' eq ref $commits) {
+      push @$commits, $entry;
+    }
+    else {
+      die sprintf "%s: unknown commits structure type", ref $commits;
+    }
+    if ($show_state) {
+      printf STDERR "\r%s %d commits processed", scalar(localtime), $count if $verbose;
+      undef $show_state;
+      $SIG{ALRM}=sub { $show_state = 1 };
+      alarm(1);
+    }
+  }
+  else {
+    print $json->encode($entry), "\n";
+  }
+}
+
+while (@ARGV) {
+  my $opt=shift @ARGV;
+  if ($opt eq '--') {
+    push @git_log_command, @ARGV;
+    undef @ARGV;
+  }
+  elsif ($opt eq "-C") {
+    chdir shift @ARGV or die $!;
+  }
+  elsif ($opt eq '--array' or $opt eq '-A') {
+    $commits=[];
+  }
+  elsif ($opt eq '--stream' or $opt eq '-S') {
+    undef $commits;
+  }
+  elsif ($opt eq '--hash' or $opt eq '-H') {
+    $commits={};
+  }
+  elsif ($opt eq '--verbose' or $opt eq '-v') {
+    $verbose=1;
+    $show_state=1;
+  }
+  else {
+    die "$0: ${opt}: unknown option\n";
+  }
+}
+
+open my $gitlog, '-|', @git_log_command, "--pretty=tformat:${format}" or die $!;
+while(defined(my $line = <$gitlog>)) {
+  chomp $line;
+  next if ($line =~ m{\A\s*\z});
+  if ($line =~ m{^log size (\d+)}) {
+    if (defined $entry) {
+      process_entry $entry, $commits;
+    }
+    $entry={};
+    read($gitlog, my $text, $1);
+    next unless (defined $text and length $text);
+    my @entries=split(/\n---\n/, $text, 1+$#$fields);
+    for my $idx (0..$#$fields) {
+      $entry->{$fields->[$idx]->{name}}=$entries[$idx] if (defined $entries[$idx]);
+    }
+  }
+  elsif ($line =~ m{^([ABDMTUXBCR])(\d*)\t(.*?)(?:\t(.*))?$}) {
+    my ($op, $pct, $file, $target) = ($1, $2, $3, $4);
+    $entry->{files}->{$file}->{op}=$diff_flags->{$op};
+    $entry->{files}->{$file}->{percent}=0+$pct if defined $pct and length $pct;
+    $entry->{files}->{$file}->{target}=$target if defined $target and length $target;
+  }
+  else {
+    print STDERR "\e[31m${line}\e[0m\n";
+  }
+}
+
+if (defined $entry) {
+  process_entry $entry, $commits;
+}
+
+undef $SIG{ALRM};
+
+printf STDERR "\r\e[K" if ($verbose);
+
+if (defined $commits) {
+  print JSON->new->canonical->pretty->utf8->encode($commits);
+}

@@ -1,0 +1,13 @@
+name: git-log-json
+version: 0.1.0
+
+authors:
+  - Paul M. Lambert <plambert@plambert.net>
+
+targets:
+  git-log-json:
+    main: src/git-log-json.cr
+
+crystal: '>= 1.15.1'
+
+license: MIT
