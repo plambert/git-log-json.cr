@@ -1,4 +1,5 @@
 require "json"
+
 require "./log_entry"
 
 class Git::JSONLog
@@ -80,7 +81,18 @@ class Git::JSONLog
 
   def run
     # my $format=join("%n---%n", map { $_->{field} } (@$fields));
-    fmt = GIT_FIELDS.map(&.[:field]).join("%n" + GIT_OUTPUT_DELIMITER + "%n")
+    # fmt = GIT_FIELDS.map(&.[:field]).join("%n" + GIT_OUTPUT_DELIMITER + "%n")
+    fmt = String.build do |str|
+      GIT_FIELDS.each do |field_definition|
+        str << field_definition[:name]
+        str << ':'
+        str << field_definition[:field]
+        str << "%n"
+        str << GIT_OUTPUT_DELIMITER
+        str << "%n"
+      end
+      str << "END%n" + GIT_OUTPUT_DELIMITER + "%n"
+    end
     args = ["-C", @gitdir.to_s] + GIT_ARGS
     args << "--pretty=tformat:#{fmt}"
     args += ["--max-count", @limit.to_s] if @limit
@@ -95,47 +107,9 @@ class Git::JSONLog
           # do nothing
         when /^log size (\d+)/
           entries << entry if entry
-          entry = LogEntry.new
           buffer = Bytes.new $1.to_i
           git.output.read_fully buffer
-          String.new(buffer).split("\n" + GIT_OUTPUT_DELIMITER + "\n").map_with_index do |text, idx|
-            case GIT_FIELDS[idx][:name]
-            when "commit"
-              entry.commit = text
-            when "author_name"
-              entry.author.name = text
-            when "author_email"
-              entry.author.email = text
-            when "author_time"
-              entry.author.time = parse_time(text)
-              # when "author_date_relative"
-              # when "author_date_iso8601"
-              # when "author_date_rfc2822"
-            when "committer_name"
-              entry.committer.name = text
-            when "committer_email"
-              entry.committer.email = text
-            when "committer_time"
-              entry.committer.time = parse_time(text)
-              # when "committer_date_relative"
-              # when "committer_date_iso8601"
-              # when "committer_date_rfc2822"
-            when "ref_names"
-              entry.ref_names = text
-            when "parents"
-              entry.parents = text
-            when "sanitized_filename_from_subject"
-              entry.sanitized_filename_from_subject = text
-            when "subject"
-              entry.subject = text
-            when "notes"
-              entry.notes = text
-            when "body"
-              entry.body = text
-            else
-              raise RuntimeError.new "#{GIT_FIELDS[idx][:name]}: unknown entry field"
-            end
-          end
+          entry = LogEntry.from buffer, "\n" + GIT_OUTPUT_DELIMITER + "\n"
         when %r{^([ABDMTUXBCR])(\d*)\t(.*?)(?:\t(.*))?$}
           raise RuntimeError.new "found file status entry before log size" unless entry
           op = FileStatus.from_char($1)
