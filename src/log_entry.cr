@@ -164,8 +164,8 @@ class Git::LogEntry
       case scan
       when .eos?
         break
-      when .scan "END" + delim
-        break
+      # when .scan "END" + delim
+      #   break
       {% for field in RawFields %}
       when .scan "{{field.id}}:"
         if scan.scan_until(delim)

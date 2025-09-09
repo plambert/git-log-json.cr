@@ -38,14 +38,19 @@ class Git::JSONLog
   property gitdir : Path = Path[Dir.current]
   property format : OutputFormat = OutputFormat::Stream
   property output_file : String? = nil
-  property? verbose : Bool = false
   property limit : Int32? = nil
+  property? verbose = false
+  property? pretty = false
 
   def initialize(opts = ARGV.dup)
     while opt = opts.shift?
       case opt
       when "--help", "-h"
         raise ArgumentError.new "#{opt}: help not defined"
+      when "--pretty"
+        @pretty = true
+      when "--no-pretty"
+        @pretty = false
       when "-n", "--limit", "--max-count"
         @limit = opts.shift?.try(&.to_i?) || raise ArgumentError.new "#{opt}: expected an integer argument"
       when %r{^-(\d+)$}
@@ -91,7 +96,7 @@ class Git::JSONLog
         str << GIT_OUTPUT_DELIMITER
         str << "%n"
       end
-      str << "END%n" + GIT_OUTPUT_DELIMITER + "%n"
+      # str << "END%n" + GIT_OUTPUT_DELIMITER + "%n"
     end
     args = ["-C", @gitdir.to_s] + GIT_ARGS
     args << "--pretty=tformat:#{fmt}"
@@ -135,14 +140,23 @@ class Git::JSONLog
         io << '\n'
       end
     in OutputFormat::Object
-      io << "{"
+      io << '{'
       entries.each_with_index do |entry, idx|
-        io << "," if idx > 0
+        io << ',' if idx > 0
+        io << "\n  " if @pretty
         io << entry.commit.inspect
-        io << ":"
-        entry.to_json(io)
+        io << ':'
+        if @pretty
+          pretty_printed = entry.to_pretty_json
+          io << ' '
+          io << pretty_printed.gsub('\n', "\n  ").rstrip("  ")
+        else
+          entry.to_json(io)
+        end
       end
-      io << "}"
+      io << '\n' if @pretty
+      io << '}'
+      io << '\n' if @pretty || io == STDOUT
     in OutputFormat::Array
       io << "["
       entries.each_with_index do |entry, idx|
@@ -150,8 +164,8 @@ class Git::JSONLog
         entry.to_json(io)
       end
       io << "]"
+      io << '\n' if io == STDOUT
     end
-    io << '\n' if io == STDOUT
     io.close unless io == STDOUT
   end
 end
