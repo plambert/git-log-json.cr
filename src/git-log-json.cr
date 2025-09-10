@@ -6,7 +6,7 @@ require "./log_entry"
 class Git::JSONLog
   alias OutputFormat = Formatter::OutputFormat
 
-  VERSION        = "0.1.0"
+  VERSION        = {{ `grep '^version:' shard.yml | awk '{print $2}'`.stringify }}
   GIT_SUBCOMMAND = "log"
   GIT_ARGS       = %w{--full-history --simplify-merges --log-size}
   GIT_FIELDS     = [
@@ -57,6 +57,9 @@ class Git::JSONLog
       case opt
       when "--help", "-h"
         raise ArgumentError.new "#{opt}: help not defined"
+      when "--version"
+        STDOUT.puts "#{PROGRAM_NAME} version #{VERSION}"
+        exit
       when "--name-status", "--with-files"
         @include_file_name_status = true
       when "--no-name-status", "--without-files"
