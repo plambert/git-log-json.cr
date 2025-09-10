@@ -59,7 +59,10 @@ end
 class Git::LogEntry
   include JSON::Serializable
 
-  RawFields    = %w{commit author_name author_email author_time committer_name committer_email committer_time ref_names parents sanitized_filename_from_subject subject notes body}
+  class ParseError < Exception
+  end
+
+  RawFields    = %w{commit author_name author_email author_time committer_name committer_email committer_time ref_names parents_list sanitized_filename_from_subject subject notes body}
   NormalFields = %w{commit author committer ref_names parents sanitized_filename_from_subject subject notes body}
 
   property! commit : String
@@ -67,7 +70,7 @@ class Git::LogEntry
   property author : PersonEntry = PersonEntry.new
   property committer : PersonEntry = PersonEntry.new
   property! ref_names : String
-  property! parents : String
+  property parents : Array(String) = [] of String
   property! sanitized_filename_from_subject : String
   property! subject : String
   property! notes : String
@@ -128,8 +131,22 @@ class Git::LogEntry
     committer.time
   end
 
+  def has_parent?(str)
+    parents.includes? str
+  end
+
+  def parent?
+    @parents[0]?
+  end
+
   private def self.parse_time(str)
     Time.unix str.to_i64
+  rescue e : ArgumentError
+    if e.message =~ /Invalid Int64/
+      raise ArgumentError.new "cannot parse time #{str.inspect}: #{e}"
+    else
+      raise e
+    end
   rescue e : Time::Format::Error
     raise RuntimeError.new "#{str.inspect}: could not parse time: #{e}"
   end
@@ -140,14 +157,21 @@ class Git::LogEntry
 
   macro define_person(field)
     if {{field.id}}_name && {{field.id}}_email && {{field.id}}_time
-      {{field.id}} = PersonEntry.new name: {{field.id}}_name, email: {{field.id}}_email, time: parse_time({{field.id}}_time)
+      time = begin
+        parse_time({{field.id}}_time)
+      rescue e
+        raise ParseError.new "could not parse time: #{e}"
+      end
+      {{field.id}} = PersonEntry.new name: {{field.id}}_name, email: {{field.id}}_email, time: time
     else
-      raise RuntimeError.new
+      raise RuntimeError.new "{{field.id}} doesn't have all variables defined"
     end
   end
 
   def self.from(string : String, delim : String)
     scan = StringScanner.new(string)
+    scanned_fields = [] of {String, String}
+    parents = [] of String
 
     # for each of the fields defined in the constant above, create a local variable
     # of type `String?`
@@ -169,7 +193,8 @@ class Git::LogEntry
       {% for field in RawFields %}
       when .scan "{{field.id}}:"
         if scan.scan_until(delim)
-          {{field.id}} = scan[0].rstrip(delim)
+          {{field.id}} = scan[0].chomp(delim)
+          scanned_fields << { {{field.stringify}}, {{field.id}} }
         else
           raise RuntimeError.new "could not find delimiter #{delim.inspect} after \"{{field.id}}:\""
         end
@@ -195,8 +220,23 @@ class Git::LogEntry
       raise RuntimeError.new "could not find #{count}: #{missing.join(", ")}"
     end
 
-    define_person author
-    define_person committer
+    begin
+      define_person author
+      define_person committer
+    rescue e : ParseError
+      raise ParseError.new "#{e}: #{scanned_fields}"
+    end
+
+    {% for field in RawFields %}
+    {% if field.ends_with? "_list" %}
+      {{ field.gsub(/_list$/, "").id }} = ({{field.id}} || "").split /\s+/
+    {% end %}
+    {% end %}
+    # parents = if parents_list
+    #             parents_list.split /\s+/
+    #           else
+    #             [] of String
+    #           end
     # author = PersonEntry.new name: author_name, email: author_email, time: parse_time(author_time)
     # committer = PersonEntry.new name: committer_name, email: committer_email, time: parse_time(committer_time)
 

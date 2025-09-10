@@ -1,17 +1,15 @@
 require "json"
 
+require "./formatter"
 require "./log_entry"
 
 class Git::JSONLog
-  enum OutputFormat
-    Stream
-    Array
-    Object
-  end
+  alias OutputFormat = Formatter::OutputFormat
 
-  VERSION    = "0.1.0"
-  GIT_ARGS   = %w{log --date-order --full-history --name-status --log-size}
-  GIT_FIELDS = [
+  VERSION        = "0.1.0"
+  GIT_SUBCOMMAND = "log"
+  GIT_ARGS       = %w{--full-history --simplify-merges --log-size}
+  GIT_FIELDS     = [
     {name: "commit", field: "%H"},
     {name: "author_name", field: "%aN"},
     {name: "author_email", field: "%aE"},
@@ -26,27 +24,65 @@ class Git::JSONLog
     # {name: "committer_date_iso8601", field: "%cI"},
     # {name: "committer_date_rfc2822", field: "%cD"},
     {name: "ref_names", field: "%D"},
-    {name: "parents", field: "%P"},
+    {name: "parents_list", field: "%P"},
     {name: "sanitized_filename_from_subject", field: "%f"},
     {name: "subject", field: "%s"},
     {name: "notes", field: "%N"},
     {name: "body", field: "%b"},
   ]
-  GIT_OUTPUT_DELIMITER = "---+++---"
 
   property gitbin : String = "git"
-  property gitdir : Path = Path[Dir.current]
-  property format : OutputFormat = OutputFormat::Stream
+  property working_directory : String? = nil
+  property git_dir : String? = nil
+  property format : OutputFormat = OutputFormat::Lines
   property output_file : String? = nil
   property limit : Int32? = nil
   property? verbose = false
-  property? pretty = false
+  property? pretty = STDOUT.tty?
+  property? streaming = true
+  property? reverse_order = false
+  property? include_file_name_status = true
+  property delimiter : String do
+    generate_random_delimiter
+  end
+  property show_format_string : Bool | String = false
+  property show_git_command : Bool | String = false
+  property git_order_argument : String = "--date-order"
+  property git_arguments : Array(String) = GIT_ARGS
+
+  # property user_arguments : Array(String) = [] of String
 
   def initialize(opts = ARGV.dup)
     while opt = opts.shift?
       case opt
       when "--help", "-h"
         raise ArgumentError.new "#{opt}: help not defined"
+      when "--name-status", "--with-files"
+        @include_file_name_status = true
+      when "--no-name-status", "--without-files"
+        @include_file_name_status = false
+      when "--all"
+        @git_arguments << opt
+      when "--date-order", "--author-date-order", "--topo-order"
+        @git_order_argument = opt
+      when "--reverse"
+        @reverse_order = true
+      when "--no-reverse"
+        @reverse_order = false
+      when "--delimiter"
+        @delimiter = "\n" + opts.shift + "\n"
+      when "--delimiter-raw"
+        @delimiter = opts.shift
+      when "--show-format-string", "--format-string"
+        @show_format_string = true
+        raise ArgumentError.new "cannot have both #{opt} and --show-git-command" if @show_git_command
+      when %r{^--show-format-string=(.*)}, %r{^--format-string=(.*)}
+        @show_format_string = true
+        @delimiter = $1
+        raise ArgumentError.new "cannot have both #{opt} and --show-git-command" if @show_git_command
+      when "--show-git-command"
+        @show_git_command = true
+        raise ArgumentError.new "cannot have both #{opt} and --show-format-string" if @show_format_string
       when "--pretty"
         @pretty = true
       when "--no-pretty"
@@ -57,8 +93,12 @@ class Git::JSONLog
         @limit = $1.to_i
       when "--git"
         @gitbin = opts.shift? || raise ArgumentError.new "#{opt}: expected an argument"
-      when "--stream", "--lines", "-S"
-        @format = OutputFormat::Stream
+      when "--streaming"
+        @streaming = true
+      when "--no-streaming"
+        @streaming = false
+      when "--lines", "-L"
+        @format = OutputFormat::Lines
       when "--array", "-A"
         @format = OutputFormat::Array
       when "--object", "-O"
@@ -68,10 +108,15 @@ class Git::JSONLog
         @output_file = nil if @output_file == "-"
       when "--verbose", "-v"
         @verbose = true
-      when "--dir", "-C"
-        @gitdir = Path[opts.shift]
+      when "-C"
+        @working_directory = opts.shift
+      when "--git-dir"
+        @git_dir = opts.shift
       when "--quiet", "-q"
         @verbose = false
+      when "--"
+        @git_arguments = opts.dup
+        opts.clear
       else
         raise ArgumentError.new "#{opt}: unknown option"
       end
@@ -84,37 +129,56 @@ class Git::JSONLog
     raise RuntimeError.new "#{str.inspect}: could not parse time: #{e}"
   end
 
-  def run
-    # my $format=join("%n---%n", map { $_->{field} } (@$fields));
-    # fmt = GIT_FIELDS.map(&.[:field]).join("%n" + GIT_OUTPUT_DELIMITER + "%n")
-    fmt = String.build do |str|
+  private def log_format_string(delimiter)
+    String.build do |str|
       GIT_FIELDS.each do |field_definition|
         str << field_definition[:name]
         str << ':'
         str << field_definition[:field]
-        str << "%n"
-        str << GIT_OUTPUT_DELIMITER
-        str << "%n"
+        str << delimiter.gsub("\n", "%n")
       end
-      # str << "END%n" + GIT_OUTPUT_DELIMITER + "%n"
     end
-    args = ["-C", @gitdir.to_s] + GIT_ARGS
-    args << "--pretty=tformat:#{fmt}"
-    args += ["--max-count", @limit.to_s] if @limit
+  end
 
-    # puts "+ #{@gitbin} #{args.join(" ")}"
-    entries = [] of LogEntry
+  private def generate_random_delimiter : String
+    "\n" + Random.new.urlsafe_base64(32) + "\n" # 32 random bytes, base64 encoded
+  end
+
+  def git_command_arguments : Array(String)
+    fmt = log_format_string delimiter
+    args = [] of String
+    if wd = @working_directory
+      args << "-C"
+      args << wd
+    end
+    if gd = @git_dir
+      args << "--git-dir"
+      args << gd
+    end
+    args << GIT_SUBCOMMAND
+    args += @git_arguments
+    args << @git_order_argument
+    args << "--name-status" if @include_file_name_status
+    args << "--reverse" if @reverse_order
+    args += ["--max-count", @limit.to_s] if @limit
+    args << "--pretty=tformat:#{fmt}"
+    args
+  end
+
+  def git_log(&)
+    args = git_command_arguments
+
     Process.run @gitbin, args: args, error: STDERR, input: Process::Redirect::Close do |git|
       entry : LogEntry? = nil
       while line = git.output.gets(chomp: true)
         case line
-        when /^\s*$/
+        when %r{^\s*$}
           # do nothing
-        when /^log size (\d+)/
-          entries << entry if entry
+        when %r{^log size (\d+)}
+          yield entry if entry
           buffer = Bytes.new $1.to_i
           git.output.read_fully buffer
-          entry = LogEntry.from buffer, "\n" + GIT_OUTPUT_DELIMITER + "\n"
+          entry = LogEntry.from buffer, delimiter
         when %r{^([ABDMTUXBCR])(\d*)\t(.*?)(?:\t(.*))?$}
           raise RuntimeError.new "found file status entry before log size" unless entry
           op = FileStatus.from_char($1)
@@ -124,49 +188,51 @@ class Git::JSONLog
           entry.files[file] = FileEntry.new op: op, pct: pct, file: file, target: target
         end
       end
-      entries << entry if entry
+      yield entry if entry
+      # entries << entry if entry
     end
+  end
 
-    io = if file = @output_file
-           File.open file, "w"
-         else
-           STDOUT
-         end
+  def git_log
+    entries = [] of LogEntry
+    git_log do |entry|
+      entries << entry
+    end
+    entries
+  end
 
-    case @format
-    in OutputFormat::Stream
-      entries.each do |entry|
-        entry.to_json(io)
-        io << '\n'
-      end
-    in OutputFormat::Object
-      io << '{'
-      entries.each_with_index do |entry, idx|
-        io << ',' if idx > 0
-        io << "\n  " if @pretty
-        io << entry.commit.inspect
-        io << ':'
-        if @pretty
-          pretty_printed = entry.to_pretty_json
-          io << ' '
-          io << pretty_printed.gsub('\n', "\n  ").rstrip("  ")
+  def run
+    if @show_format_string
+      format_string = log_format_string delimiter
+      puts format_string.inspect
+      exit
+    end
+    if @show_git_command
+      STDOUT << @gitbin
+      git_command_arguments.each do |arg|
+        STDOUT << ' '
+        if arg =~ %r{^[A-Za-z0-9_=\-:+.,]+$}
+          STDOUT << arg
         else
-          entry.to_json(io)
+          STDOUT << arg.inspect
         end
       end
-      io << '\n' if @pretty
-      io << '}'
-      io << '\n' if @pretty || io == STDOUT
-    in OutputFormat::Array
-      io << "["
-      entries.each_with_index do |entry, idx|
-        io << "," if idx > 0
-        entry.to_json(io)
-      end
-      io << "]"
-      io << '\n' if io == STDOUT
+      STDOUT << '\n'
+      exit
     end
-    io.close unless io == STDOUT
+    formatter = Git::Formatter.new(@format, @output_file, @pretty)
+    if @streaming
+      formatter.start
+      git_log do |entry|
+        STDERR << '.' if @verbose
+        formatter.write entry
+      end
+      formatter.finish
+      STDERR << '\n' if @verbose
+    else
+      entries = git_log
+      formatter.write entries
+    end
   end
 end
 
